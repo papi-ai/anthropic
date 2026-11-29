@@ -46,6 +46,7 @@ final class AnthropicProviderFactory extends AbstractProviderFactory
             new Setting('replay_thinking', false, 'Send thinking back: "off", "fail_on_edit" or "drop_on_edit"'),
             new Setting('compact_at', false, 'Input tokens at which the server summarises the conversation'),
             new Setting('clear_tool_results_at', false, 'Input tokens at which the server clears old tool results'),
+            ...$this->timeoutSettings(),
         ];
     }
 
@@ -58,6 +59,7 @@ final class AnthropicProviderFactory extends AbstractProviderFactory
             'defaultEffort' => $values->effort(),
             'thinkingReplay' => $this->thinkingReplay($values->stringOrNull('replay_thinking')),
             'contextEdits' => $this->contextEdits($values->intOrNull('clear_tool_results_at'), $values->intOrNull('compact_at')),
+            'timeouts' => $values->timeouts(),
         ]));
     }
 

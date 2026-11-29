@@ -22,6 +22,7 @@ use PapiAI\Core\Exception\AuthenticationException;
 use PapiAI\Core\Exception\ProviderException;
 use PapiAI\Core\Exception\RateLimitException;
 use PapiAI\Core\Exception\UnknownEffortException;
+use PapiAI\Core\Http\Timeouts;
 use PapiAI\Core\Message;
 use PapiAI\Core\Response;
 use PapiAI\Core\Role;
@@ -98,6 +99,7 @@ class AnthropicProvider implements ProviderInterface, NamedToolSelectableInterfa
      * @param Effort|null $defaultEffort Extended-thinking effort when none is given per call
      * @param ThinkingReplay $thinkingReplay Whether thinking goes back to the API, for a caller whose history only grows
      * @param list<ContextEditInterface> $contextEdits Edits the API applies on its side, such as compaction
+     * @param Timeouts $timeouts How long to wait on the network
      */
     public function __construct(
         private readonly string $apiKey,
@@ -106,6 +108,7 @@ class AnthropicProvider implements ProviderInterface, NamedToolSelectableInterfa
         private readonly ?Effort $defaultEffort = null,
         private readonly ThinkingReplay $thinkingReplay = ThinkingReplay::Off,
         private readonly array $contextEdits = [],
+        private readonly Timeouts $timeouts = new Timeouts(),
     ) {
     }
 
@@ -866,6 +869,14 @@ class AnthropicProvider implements ProviderInterface, NamedToolSelectableInterfa
     }
 
     /**
+     * The URL chat and streaming post to. Protected so a test double can point it elsewhere.
+     */
+    protected function chatUrl(): string
+    {
+        return self::API_URL;
+    }
+
+    /**
      * Send a synchronous POST request to the Anthropic Messages API.
      *
      * Captures response headers (including retry-after) and decodes the JSON response.
@@ -881,7 +892,7 @@ class AnthropicProvider implements ProviderInterface, NamedToolSelectableInterfa
      */
     protected function request(array $payload): array
     {
-        $ch = curl_init(self::API_URL);
+        $ch = curl_init($this->chatUrl());
 
         $responseHeaders = [];
         curl_setopt_array($ch, [
@@ -898,8 +909,10 @@ class AnthropicProvider implements ProviderInterface, NamedToolSelectableInterfa
                 return strlen($header);
             },
         ]);
+        $this->timeouts->applyTo($ch);
 
         $response = curl_exec($ch);
+        $this->timeouts->throwIfTimedOut($ch, $this->getName());
         $httpCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
         $error = curl_error($ch);
 
@@ -1037,7 +1050,7 @@ class AnthropicProvider implements ProviderInterface, NamedToolSelectableInterfa
      */
     protected function streamRequest(array $payload): Generator
     {
-        $ch = curl_init(self::API_URL);
+        $ch = curl_init($this->chatUrl());
 
         $buffer = '';
 
@@ -1051,7 +1064,9 @@ class AnthropicProvider implements ProviderInterface, NamedToolSelectableInterfa
                 return strlen($data);
             },
         ]);
+        $this->timeouts->applyToStream($ch);
         curl_exec($ch);
+        $this->timeouts->throwIfTimedOut($ch, $this->getName());
 
         yield from $this->eventsIn((int) curl_getinfo($ch, CURLINFO_HTTP_CODE), curl_error($ch), $buffer);
     }

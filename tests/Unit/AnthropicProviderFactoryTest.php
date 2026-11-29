@@ -20,6 +20,7 @@ use PapiAI\Anthropic\ToolResultClearing;
 use PapiAI\Core\Effort;
 use PapiAI\Core\Exception\ConfigurationException;
 use PapiAI\Core\Factory\ComposerDiscovery;
+use PapiAI\Core\Http\Timeouts;
 
 describe('AnthropicProviderFactory', function () {
     beforeEach(function () {
@@ -42,7 +43,7 @@ describe('AnthropicProviderFactory', function () {
 
     it('takes what the constructor takes', function () {
         expect(array_map(fn ($setting) => $setting->name, $this->factory->settings()))
-            ->toBe(['api_key', 'model', 'max_tokens', 'effort', 'replay_thinking', 'compact_at', 'clear_tool_results_at']);
+            ->toBe(['api_key', 'model', 'max_tokens', 'effort', 'replay_thinking', 'compact_at', 'clear_tool_results_at', 'connect_timeout', 'timeout', 'stream_idle_timeout']);
     });
 
     it('builds the provider from its settings', function () {
@@ -97,6 +98,16 @@ describe('AnthropicProviderFactory', function () {
             ConfigurationException::class,
             'Setting "compact_at" of provider "anthropic" is invalid: Compaction cannot trigger below 50000 input tokens; 1000 given.',
         );
+    });
+
+    it('takes its timeouts from the settings, in seconds', function () {
+        $provider = $this->factory->create(['api_key' => 'k', 'connect_timeout' => 5, 'timeout' => 120, 'stream_idle_timeout' => 30]);
+
+        expect(($this->property)($provider, 'timeouts'))->toEqual(new Timeouts(connect: 5, total: 120, idle: 30));
+    });
+
+    it('keeps the usual timeouts when none is set', function () {
+        expect(($this->property)($this->factory->create(['api_key' => 'k']), 'timeouts'))->toEqual(new Timeouts());
     });
 
     it('refuses to build without its required settings', function () {
