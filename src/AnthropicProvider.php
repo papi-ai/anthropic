@@ -17,11 +17,15 @@ namespace PapiAI\Anthropic;
 use Generator;
 use PapiAI\Core\Contracts\NamedToolSelectableInterface;
 use PapiAI\Core\Contracts\ProviderInterface;
+use PapiAI\Core\Contracts\TransportInterface;
 use PapiAI\Core\Effort;
 use PapiAI\Core\Exception\AuthenticationException;
 use PapiAI\Core\Exception\ProviderException;
 use PapiAI\Core\Exception\RateLimitException;
 use PapiAI\Core\Exception\UnknownEffortException;
+use PapiAI\Core\Http\CurlTransport;
+use PapiAI\Core\Http\HttpRequest;
+use PapiAI\Core\Http\ProviderTransport;
 use PapiAI\Core\Http\Timeouts;
 use PapiAI\Core\Message;
 use PapiAI\Core\Response;
@@ -40,8 +44,8 @@ use RuntimeException;
  * handling format conversion in both directions. Supports chat completions, streaming,
  * tool calling, vision (multimodal), structured output, and prompt caching (cache_control).
  *
- * Authentication is via API key passed in the x-api-key header. All HTTP is done with ext-curl
- * directly, with no HTTP abstraction layer. Respects retry-after headers for rate limiting.
+ * Authentication is via API key passed in the x-api-key header. All HTTP goes through core's transport,
+ * which uses ext-curl unless another is given. Respects retry-after headers for rate limiting.
  *
  * @see https://docs.anthropic.com/en/docs
  */
@@ -92,6 +96,8 @@ class AnthropicProvider implements ProviderInterface, NamedToolSelectableInterfa
 
     protected ?int $lastRetryAfter = null;
 
+    private readonly ProviderTransport $http;
+
     /**
      * @param string      $apiKey       Anthropic API key for authentication
      * @param string      $defaultModel Default model identifier
@@ -100,6 +106,7 @@ class AnthropicProvider implements ProviderInterface, NamedToolSelectableInterfa
      * @param ThinkingReplay $thinkingReplay Whether thinking goes back to the API, for a caller whose history only grows
      * @param list<ContextEditInterface> $contextEdits Edits the API applies on its side, such as compaction
      * @param Timeouts $timeouts How long to wait on the network
+     * @param TransportInterface|null $transport What carries the requests; a CurlTransport with those timeouts unless given
      */
     public function __construct(
         private readonly string $apiKey,
@@ -109,7 +116,9 @@ class AnthropicProvider implements ProviderInterface, NamedToolSelectableInterfa
         private readonly ThinkingReplay $thinkingReplay = ThinkingReplay::Off,
         private readonly array $contextEdits = [],
         private readonly Timeouts $timeouts = new Timeouts(),
+        ?TransportInterface $transport = null,
     ) {
+        $this->http = new ProviderTransport($this->getName(), $transport ?? new CurlTransport($timeouts));
     }
 
     /**
@@ -885,49 +894,21 @@ class AnthropicProvider implements ProviderInterface, NamedToolSelectableInterfa
      *
      * @return array The decoded API response
      *
-     * @throws RuntimeException        When the cURL request fails
+     * @throws RuntimeException        When the request gets no answer
      * @throws AuthenticationException When the API key is invalid (HTTP 401)
      * @throws RateLimitException      When rate limited (HTTP 429)
      * @throws ProviderException       When the API returns any other error
      */
     protected function request(array $payload): array
     {
-        $ch = curl_init($this->chatUrl());
+        $response = $this->http->send(new HttpRequest('POST', $this->chatUrl(), $this->headersFor($payload), (string) json_encode($payload)));
+        $retryAfter = $response->header('retry-after');
+        $this->lastRetryAfter = $retryAfter !== null ? (int) $retryAfter : null;
 
-        $responseHeaders = [];
-        curl_setopt_array($ch, [
-            CURLOPT_POST => true,
-            CURLOPT_POSTFIELDS => json_encode($payload),
-            CURLOPT_RETURNTRANSFER => true,
-            CURLOPT_HTTPHEADER => $this->headersFor($payload),
-            CURLOPT_HEADERFUNCTION => function ($ch, $header) use (&$responseHeaders) {
-                $parts = explode(':', $header, 2);
-                if (count($parts) === 2) {
-                    $responseHeaders[strtolower(trim($parts[0]))] = trim($parts[1]);
-                }
+        $data = json_decode($response->body, true);
 
-                return strlen($header);
-            },
-        ]);
-        $this->timeouts->applyTo($ch);
-
-        $response = curl_exec($ch);
-        $this->timeouts->throwIfTimedOut($ch, $this->getName());
-        $httpCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
-        $error = curl_error($ch);
-
-        $this->lastRetryAfter = isset($responseHeaders['retry-after'])
-            ? (int) $responseHeaders['retry-after']
-            : null;
-
-        if ($error !== '') {
-            throw new RuntimeException("Anthropic API request failed: {$error}");
-        }
-
-        $data = json_decode($response, true);
-
-        if ($httpCode >= 400) {
-            $this->throwForStatusCode($httpCode, $data, $response);
+        if ($response->status >= 400) {
+            $this->throwForStatusCode($response->status, $data, $response->body);
         }
 
         return $data;
@@ -1050,30 +1031,29 @@ class AnthropicProvider implements ProviderInterface, NamedToolSelectableInterfa
      */
     protected function streamRequest(array $payload): Generator
     {
-        $ch = curl_init($this->chatUrl());
+        $stream = $this->http->stream(new HttpRequest(
+            'POST',
+            $this->chatUrl(),
+            [...$this->headersFor($payload), 'Accept: text/event-stream'],
+            (string) json_encode($payload),
+        ));
 
-        $buffer = '';
+        if ($stream->status >= 400) {
+            yield from $this->eventsIn($stream->status, '', $stream->body());
 
-        curl_setopt_array($ch, [
-            CURLOPT_POST => true,
-            CURLOPT_POSTFIELDS => json_encode($payload),
-            CURLOPT_HTTPHEADER => [...$this->headersFor($payload), 'Accept: text/event-stream'],
-            CURLOPT_WRITEFUNCTION => function ($ch, $data) use (&$buffer) {
-                $buffer .= $data;
+            return;
+        }
 
-                return strlen($data);
-            },
-        ]);
-        $this->timeouts->applyToStream($ch);
-        curl_exec($ch);
-        $this->timeouts->throwIfTimedOut($ch, $this->getName());
-
-        yield from $this->eventsIn((int) curl_getinfo($ch, CURLINFO_HTTP_CODE), curl_error($ch), $buffer);
+        foreach ($stream->lines() as $line) {
+            yield from $this->eventsIn($stream->status, '', $line);
+        }
     }
 
     /**
      * The events of a streamed response, or the failure that came in their place: a request
      * that never reached the API, or one it refused.
+     *
+     * @param string $transportError Deprecated: the transport reports a request that got no answer, so nothing is passed here
      *
      * @return Generator<int, array<array-key, mixed>>
      */
