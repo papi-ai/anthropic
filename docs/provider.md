@@ -186,6 +186,6 @@ setting throws `ConfigurationException` before any request is made.
 
 ## Requirements
 
-- PHP 8.2+
+- PHP 8.3+
 - `ext-curl`
 - `papi-ai/papi-core`, which Composer installs alongside
